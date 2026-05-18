@@ -1,0 +1,406 @@
+#importamos librerias
+from datetime import datetime
+import statistics
+import time
+import os
+import math
+import threading
+import smbus2
+import bme280
+import RPi.GPIO as GPIO
+from time import sleep
+
+import board
+import busio
+import adafruit_ads1x15.ads1115 as ADS
+from adafruit_ads1x15.analog_in import AnalogIn
+
+
+
+with open('/home/pi/meteo/senso/identity.txt', 'r') as f:
+    identity = f.readline().strip()
+
+
+#definimos pines
+GPIO.setmode(GPIO.BCM)
+GPIO.setwarnings(False)
+
+#LED
+GPIO.setup(13, GPIO.OUT)
+
+#Pluviómetro
+PLUVIO_PIN = 26
+MM_POR_PULSO = 0.28
+GPIO.setup(PLUVIO_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+
+
+#sensor BME280
+trying = True
+bme_port = 1
+bme_address = 0x76
+bme_bus = smbus2.SMBus(bme_port)
+bme_calibration_params = None
+
+while trying:
+    try:
+        bme_bus.write_byte_data(bme_address, 0xA5, 0x5A)
+        bme_calibration_params = bme280.load_calibration_params(bme_bus, bme_address)
+        trying = False
+    except OSError:
+        print("No se encuentra BME280. Reintentando...")
+        sleep(1)
+
+
+#ADS115 anemómetro y veleta
+i2c = busio.I2C(board.SCL, board.SDA)
+ads = ADS.ADS1115(i2c)
+
+veleta = AnalogIn(ads, ADS.P0)       # AIN0
+anemometro = AnalogIn(ads, ADS.P1)   # AIN1
+
+
+#los calibramos
+
+#veleta
+VDIR_MIN = 1.27
+VDIR_MAX = 3.86
+DIR_OFFSET = 0.0
+
+# anemómetro
+VWS_ZERO = 0
+VWS_MAX = 5.0
+WS_MAX = 30.0
+
+
+#cabereas toa5
+key1 = '"TOA5","{0}","RASPZERO","0001","raspbian","senso01","",""'.format(identity)
+
+key2 = '"TIMESTAMP","RECORD",' \
+       '"Temp01_Min","Temp01_Avg","Temp01_Max","Temp01_Std",' \
+       '"RH01_Min","RH01_Avg","RH01_Max","RH01_Std",' \
+       '"PA01_Min","PA01_Avg","PA01_Max","PA01_Std",' \
+       '"WS01_Min","WS01_Avg","WS01_Max","WS01_Std",' \
+       '"WD01_AvgDeg","WD01_AvgTxt",' \
+       '"Rain01_Acc10min","Rain01_Day"'
+
+key3 = '"TS","RN",' \
+       '"Deg C","Deg C","Deg C","Deg C",' \
+       '"%","%","%","%",' \
+       '"hPa","hPa","hPa","hPa",' \
+       '"m/s","m/s","m/s","m/s",' \
+       '"deg","txt",' \
+       '"mm","mm"'
+
+
+#configuramos 5 seg de muestreo
+T_S = 5 #tiempomuestreo
+
+RN = 0
+running = True
+lastsample = time.time()
+last_average_mark = None
+
+
+#lluvia
+rain_lock = threading.Lock()
+rain_pulses_10min = 0
+rain_pulses_day = 0
+current_rain_day = datetime.now().strftime("%Y%m%d")
+
+
+#estructura de datos
+Temp = {'data': [], 'Min': float('nan'), 'Avg': float('nan'), 'Max': float('nan'), 'Std': float('nan')}
+RH   = {'data': [], 'Min': float('nan'), 'Avg': float('nan'), 'Max': float('nan'), 'Std': float('nan')}
+PA   = {'data': [], 'Min': float('nan'), 'Avg': float('nan'), 'Max': float('nan'), 'Std': float('nan')}
+WS   = {'data': [], 'Min': float('nan'), 'Avg': float('nan'), 'Max': float('nan'), 'Std': float('nan')}
+
+WD   = {'data': [], 'AvgDeg': float('nan'), 'AvgTxt': 'NA'}
+
+
+#definimos las funciones que necesitamos
+
+#crear directorio
+def get_directory(now):
+    return f'/home/pi/meteo/data/{now.strftime("%Y")}/{now.strftime("%m")}/{now.strftime("%d")}'
+
+
+def get_tmp_filename(now):
+    return f'{identity[0:3]}_{now.strftime("%Y%m%d%H%M")}.tmp'
+
+
+def ensure_directory(path):
+    os.makedirs(path, exist_ok=True)
+
+
+def create_new_tmp_file(now):
+    directory = get_directory(now)
+    ensure_directory(directory)
+
+    filepath = os.path.join(directory, get_tmp_filename(now))
+
+    with open(filepath, 'a') as f:
+        f.write(key1 + '\n')
+        f.write(key2 + '\n')
+        f.write(key3 + '\n')
+
+    print(f'Nuevo fichero creado: {filepath}')
+    return filepath
+
+
+def close_tmp_file(filepath):
+    if not filepath:
+        return
+
+    if not os.path.exists(filepath):
+        return
+
+    dat_file = os.path.splitext(filepath)[0] + '.dat'
+
+    try:
+        os.rename(filepath, dat_file)
+        print(f'Fichero cerrado: {dat_file}')
+    except FileExistsError:
+        alt_dat_file = os.path.splitext(filepath)[0] + '(1).dat'
+        os.rename(filepath, alt_dat_file)
+        print(f'Fichero cerrado: {alt_dat_file}')
+    except Exception as e:
+        print(f'Error al cerrar fichero {filepath}: {e}')
+
+
+def limitar(valor, vmin, vmax):
+    return max(vmin, min(valor, vmax))
+
+#funcion veleta
+def voltaje_a_direccion(v):
+    v = limitar(v, VDIR_MIN, VDIR_MAX)
+
+    deg = (v - VDIR_MIN) / (VDIR_MAX - VDIR_MIN) * 360.0
+    deg = deg + DIR_OFFSET
+
+    while deg < 0:
+        deg += 360
+
+    while deg >= 360:
+        deg -= 360
+
+    return deg
+
+#funcion anemometro
+def voltaje_a_velocidad(v):
+    if v <= VWS_ZERO:
+        return 0.0
+
+    ws = (v - VWS_ZERO) / (VWS_MAX - VWS_ZERO) * WS_MAX
+
+    if ws < 0:
+        ws = 0.0
+
+    return ws
+
+#funcion dirección proyectada
+def direccion_media_grados(lista_deg):
+    if not lista_deg:
+        return float('nan')
+
+    sin_sum = sum(math.sin(math.radians(d)) for d in lista_deg)
+    cos_sum = sum(math.cos(math.radians(d)) for d in lista_deg)
+
+    if abs(sin_sum) < 1e-12 and abs(cos_sum) < 1e-12:
+        return float('nan')
+
+    ang = math.degrees(math.atan2(sin_sum, cos_sum))
+
+    if ang < 0:
+        ang += 360
+
+    return ang
+
+
+def grados_a_rumbo(deg):
+    """
+    Convierte grados a 8 sectores:
+    N, NE, E, SE, S, SW, W, NW
+    """
+    if deg != deg:
+        return "NA"
+
+    sectores = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    idx = int((deg + 22.5) // 45) % 8
+    return sectores[idx]
+
+#funcion pluvio
+def rain_callback(channel):
+    global rain_pulses_10min, rain_pulses_day
+
+    with rain_lock:
+        rain_pulses_10min += 1
+        rain_pulses_day += 1
+
+
+GPIO.add_event_detect(
+    PLUVIO_PIN,
+    GPIO.FALLING,
+    callback=rain_callback,
+    bouncetime=150
+)
+
+
+#crear fichero
+now = datetime.now()
+file = create_new_tmp_file(now)
+
+# cambia si cambia año, mes, día u hora
+current_slot = now.strftime("%Y%m%d%H")
+
+
+#bucle ppal
+try:
+    while running:
+
+        time_now = time.time()
+        now = datetime.now()
+
+        # ----------------------------------------------------
+        # 1) Reset lluvia diaria si cambia el día
+        # ----------------------------------------------------
+        today_str = now.strftime("%Y%m%d")
+
+        if today_str != current_rain_day:
+            with rain_lock:
+                rain_pulses_day = 0
+
+            current_rain_day = today_str
+
+        # ----------------------------------------------------
+        # 2) Cambio de fichero si cambia año/mes/día/hora real
+        # ----------------------------------------------------
+        expected_slot = now.strftime("%Y%m%d%H")
+        expected_directory = get_directory(now)
+        file_directory = os.path.dirname(file) if file else ""
+
+        if expected_slot != current_slot or file_directory != expected_directory:
+            close_tmp_file(file)
+            file = create_new_tmp_file(now)
+            current_slot = expected_slot
+
+        # ----------------------------------------------------
+        # 3) Guardado sincronizado cada 10 min exactos
+        # ----------------------------------------------------
+        average_mark = now.strftime("%Y%m%d%H%M")
+
+        if now.minute % 10 == 0 and now.second < 3 and average_mark != last_average_mark:
+
+            last_average_mark = average_mark
+
+            for meteo_var in [Temp, RH, PA, WS]:
+                if meteo_var['data']:
+                    meteo_var["Min"] = min(meteo_var['data'])
+                    meteo_var["Avg"] = statistics.mean(meteo_var['data'])
+                    meteo_var["Max"] = max(meteo_var['data'])
+                    meteo_var["Std"] = statistics.pstdev(meteo_var['data']) if len(meteo_var['data']) > 1 else 0.0
+                else:
+                    meteo_var["Min"] = float('nan')
+                    meteo_var["Avg"] = float('nan')
+                    meteo_var["Max"] = float('nan')
+                    meteo_var["Std"] = float('nan')
+
+            if WD['data']:
+                WD["AvgDeg"] = direccion_media_grados(WD['data'])
+                WD["AvgTxt"] = grados_a_rumbo(WD["AvgDeg"])
+            else:
+                WD["AvgDeg"] = float('nan')
+                WD["AvgTxt"] = "NA"
+
+            with rain_lock:
+                rain_10min_mm = rain_pulses_10min * MM_POR_PULSO
+                rain_day_mm = rain_pulses_day * MM_POR_PULSO
+                rain_pulses_10min = 0
+
+            RN += 1
+
+            line = f'"{now.strftime("%Y-%m-%d %H:%M:%S")}",{RN},' \
+                   f'{Temp["Min"]:.2f},{Temp["Avg"]:.2f},{Temp["Max"]:.2f},{Temp["Std"]:.2f},' \
+                   f'{RH["Min"]:.2f},{RH["Avg"]:.2f},{RH["Max"]:.2f},{RH["Std"]:.2f},' \
+                   f'{PA["Min"]:.2f},{PA["Avg"]:.2f},{PA["Max"]:.2f},{PA["Std"]:.2f},' \
+                   f'{WS["Min"]:.2f},{WS["Avg"]:.2f},{WS["Max"]:.2f},{WS["Std"]:.2f},' \
+                   f'{WD["AvgDeg"]:.1f},"{WD["AvgTxt"]}",' \
+                   f'{rain_10min_mm:.2f},{rain_day_mm:.2f}'
+
+            try:
+                with open(file, 'a') as f:
+                    f.write(line + '\n')
+            except Exception as e:
+                print(f'Error al escribir en fichero: {e}')
+
+            Temp['data'] = []
+            RH['data'] = []
+            PA['data'] = []
+            WS['data'] = []
+            WD['data'] = []
+
+        # ----------------------------------------------------
+        # 4) Muestreo cada 5 segundos
+        # ----------------------------------------------------
+        if (time_now - lastsample) > T_S:
+
+            lastsample = time.time()
+            now = datetime.now()
+
+            try:
+                # BME280
+                b_data = bme280.sample(
+                    bme_bus,
+                    bme_address,
+                    bme_calibration_params
+                )
+
+                Temp['data'].append(b_data.temperature)
+                RH['data'].append(b_data.humidity)
+                PA['data'].append(b_data.pressure)
+
+                # Viento
+                v_dir = veleta.voltage
+                v_ws = anemometro.voltage
+
+                dir_deg = voltaje_a_direccion(v_dir)
+                ws_ms = voltaje_a_velocidad(v_ws)
+
+                WS['data'].append(ws_ms)
+                WD['data'].append(dir_deg)
+
+                with rain_lock:
+                    rain_10min_live = rain_pulses_10min * MM_POR_PULSO
+                    rain_day_live = rain_pulses_day * MM_POR_PULSO
+
+                line = f'"{now.strftime("%Y-%m-%d %H:%M:%S")}",{RN},' \
+                       f'{Temp["data"][-1]:.2f},{Temp["Avg"]:.2f},{Temp["Max"]:.2f},{Temp["Std"]:.2f},' \
+                       f'{RH["data"][-1]:.2f},{RH["Avg"]:.2f},{RH["Max"]:.2f},{RH["Std"]:.2f},' \
+                       f'{PA["data"][-1]:.2f},{PA["Avg"]:.2f},{PA["Max"]:.2f},{PA["Std"]:.2f},' \
+                       f'{WS["data"][-1]:.2f},{WS["Avg"]:.2f},{WS["Max"]:.2f},{WS["Std"]:.2f},' \
+                       f'{dir_deg:.1f},"{grados_a_rumbo(dir_deg)}",' \
+                       f'{rain_10min_live:.2f},{rain_day_live:.2f}'
+
+                with open('/home/pi/meteo/senso/last.tmp', 'w') as f:
+                    f.write(line)
+
+            except OSError:
+                pass
+
+            except Exception as e:
+                print(f'Error en muestreo: {e}')
+
+        time.sleep(0.5)
+
+
+except KeyboardInterrupt:
+    print("Programa detenido por teclado.")
+
+
+finally:
+    try:
+        GPIO.remove_event_detect(PLUVIO_PIN)
+    except Exception:
+        pass
+
+    close_tmp_file(file)
+    GPIO.cleanup()
